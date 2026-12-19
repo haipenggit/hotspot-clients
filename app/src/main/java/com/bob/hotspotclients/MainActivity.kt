@@ -70,7 +70,7 @@ class MainActivity : Activity() {
         return result
     }
 
-    /** Hotspot interfaces are usually ap*, swlan*, wlan1; cellular is rmnet*/ccmni*. */
+    /** Hotspot interfaces are usually ap/swlan/wlan1; cellular is rmnet/ccmni. */
     private fun hotspotCandidates(ifaces: List<Iface>): List<Iface> {
         val cellularPrefixes = listOf("rmnet", "ccmni", "tun", "ppp", "clat")
         return ifaces.filter { iface ->
