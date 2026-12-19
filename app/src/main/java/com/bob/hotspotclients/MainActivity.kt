@@ -88,9 +88,8 @@ class MainActivity : Activity() {
         selfSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         hotspotSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         wifiSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scrollContent.addView(selfSection)
-        scrollContent.addView(hotspotSection)
         scrollContent.addView(wifiSection)
+        scrollContent.addView(hotspotSection)
         root.addView(ScrollView(this).apply { addView(scrollContent) })
 
         setContentView(root)
@@ -217,25 +216,26 @@ class MainActivity : Activity() {
             val selfIps = candidates.mapNotNull { it.address.hostAddress }.toSet()
 
             runOnUiThread {
-                selfSection.addView(sectionTitle("本机"))
-                if (candidates.isEmpty()) {
-                    selfSection.addView(emptyHint("没找到热点/WiFi网卡"))
+                wifiSection.addView(sectionTitle("WiFi组"))
+                if (wifiIfaces.isEmpty()) {
+                    wifiSection.addView(emptyHint("未连接WiFi"))
+                } else {
+                    wifiIfaces.forEach { iface ->
+                        wifiSection.addView(card("本机IP（WiFi）",
+                            "${iface.address.hostAddress} · 网卡 ${iface.name}", accent = true))
+                    }
+                    wifiSection.addView(emptyHint("扫描WiFi设备中…"))
+                }
+                hotspotSection.addView(sectionTitle("热点组"))
+                if (hotspotIfaces.isEmpty()) {
+                    hotspotSection.addView(emptyHint("热点未开启"))
                 } else {
                     hotspotIfaces.forEach { iface ->
-                        selfSection.addView(card("本机热点网关",
+                        hotspotSection.addView(card("本机IP（热点网关）",
                             "${iface.address.hostAddress} · 网卡 ${iface.name}", accent = true))
                     }
-                    wifiIfaces.forEach { iface ->
-                        selfSection.addView(card("本机所连WiFi",
-                            "${iface.address.hostAddress} · 网卡 ${iface.name}", accent = true))
-                    }
+                    hotspotSection.addView(emptyHint("扫描热点设备中…"))
                 }
-                hotspotSection.addView(sectionTitle("热点连接设备"))
-                hotspotSection.addView(emptyHint(
-                    if (hotspotIfaces.isEmpty()) "热点未开启" else "扫描中…"))
-                wifiSection.addView(sectionTitle("所连WiFi的设备"))
-                wifiSection.addView(emptyHint(
-                    if (wifiIfaces.isEmpty()) "未连接WiFi" else "扫描中…"))
             }
 
             // Raw mDNS queries bound to each interface (NsdManager only
@@ -274,32 +274,44 @@ class MainActivity : Activity() {
             val wifiDevices = scanGroup(wifiIfaces)
 
             runOnUiThread {
-                hotspotSection.removeAllViews()
-                hotspotSection.addView(sectionTitle("热点连接设备（${hotspotDevices.size} 台）"))
-                if (hotspotIfaces.isEmpty()) {
-                    hotspotSection.addView(emptyHint("热点未开启"))
-                } else if (hotspotDevices.isEmpty()) {
-                    hotspotSection.addView(emptyHint("没扫到设备，确认有设备连着热点"))
-                } else {
-                    hotspotDevices.forEach { device ->
-                        val ports = if (device.openPorts.isEmpty()) ""
-                        else " · 开放端口 ${device.openPorts.joinToString(", ")}"
-                        hotspotSection.addView(
-                            card(device.name ?: "未知设备", "${device.ip}$ports"))
-                    }
-                }
                 wifiSection.removeAllViews()
-                wifiSection.addView(sectionTitle("所连WiFi的设备（${wifiDevices.size} 台）"))
+                wifiSection.addView(sectionTitle("WiFi组（设备 ${wifiDevices.size} 台）"))
                 if (wifiIfaces.isEmpty()) {
                     wifiSection.addView(emptyHint("未连接WiFi"))
-                } else if (wifiDevices.isEmpty()) {
-                    wifiSection.addView(emptyHint("没扫到设备"))
                 } else {
-                    wifiDevices.forEach { device ->
-                        val ports = if (device.openPorts.isEmpty()) ""
-                        else " · 开放端口 ${device.openPorts.joinToString(", ")}"
-                        wifiSection.addView(
-                            card(device.name ?: "未知设备", "${device.ip}$ports"))
+                    wifiIfaces.forEach { iface ->
+                        wifiSection.addView(card("本机IP（WiFi）",
+                            "${iface.address.hostAddress} · 网卡 ${iface.name}", accent = true))
+                    }
+                    if (wifiDevices.isEmpty()) {
+                        wifiSection.addView(emptyHint("没扫到WiFi设备"))
+                    } else {
+                        wifiDevices.forEach { device ->
+                            val ports = if (device.openPorts.isEmpty()) ""
+                            else " · 开放端口 ${device.openPorts.joinToString(", ")}"
+                            wifiSection.addView(
+                                card(device.name ?: "未知设备", "${device.ip}$ports"))
+                        }
+                    }
+                }
+                hotspotSection.removeAllViews()
+                hotspotSection.addView(sectionTitle("热点组（设备 ${hotspotDevices.size} 台）"))
+                if (hotspotIfaces.isEmpty()) {
+                    hotspotSection.addView(emptyHint("热点未开启"))
+                } else {
+                    hotspotIfaces.forEach { iface ->
+                        hotspotSection.addView(card("本机IP（热点网关）",
+                            "${iface.address.hostAddress} · 网卡 ${iface.name}", accent = true))
+                    }
+                    if (hotspotDevices.isEmpty()) {
+                        hotspotSection.addView(emptyHint("没扫到设备，确认有设备连着热点"))
+                    } else {
+                        hotspotDevices.forEach { device ->
+                            val ports = if (device.openPorts.isEmpty()) ""
+                            else " · 开放端口 ${device.openPorts.joinToString(", ")}"
+                            hotspotSection.addView(
+                                card(device.name ?: "未知设备", "${device.ip}$ports"))
+                        }
                     }
                 }
             }
