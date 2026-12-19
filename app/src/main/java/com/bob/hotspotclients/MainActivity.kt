@@ -107,9 +107,11 @@ class MainActivity : Activity() {
         setPadding(0, dp(18), 0, dp(8))
     }
 
-    private fun card(title: String, subtitle: String, accent: Boolean = false): LinearLayout {
+    private fun card(title: String, subtitle: String, accent: Boolean = false,
+                     onClick: (() -> Unit)? = null): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            if (onClick != null) setOnClickListener { onClick() }
             setPadding(dp(14), dp(12), dp(14), dp(12))
             background = GradientDrawable().apply {
                 cornerRadius = dp(12).toFloat()
@@ -271,7 +273,7 @@ class MainActivity : Activity() {
                         it.substringAfterLast(".").toIntOrNull() ?: 0 }) {
                         if (ip in selfIps) continue
                         val ports = alive[ip].orEmpty()
-                        val name = rawNames[ip] ?: mdnsNames[ip] ?: ssdpNames[ip]
+                        val name = savedLabel(ip) ?: rawNames[ip] ?: mdnsNames[ip] ?: ssdpNames[ip]
                             ?: mdnsUnicastName(ip) ?: netbiosName(ip) ?: reverseDns(ip)
                             ?: httpTitle(ip, ports) ?: guessByPorts(ports)
                         devices.add(Device(ip, name, ports))
@@ -300,7 +302,8 @@ class MainActivity : Activity() {
                             val ports = if (device.openPorts.isEmpty()) ""
                             else " · 开放端口 ${device.openPorts.joinToString(", ")}"
                             wifiSection.addView(
-                                card(device.name ?: "未知设备", "${device.ip}$ports"))
+                                card(device.name ?: "未知设备", "${device.ip}$ports · 点按改名",
+                                onClick = { renameDevice(device) }))
                         }
                     }
                 }
@@ -320,13 +323,37 @@ class MainActivity : Activity() {
                             val ports = if (device.openPorts.isEmpty()) ""
                             else " · 开放端口 ${device.openPorts.joinToString(", ")}"
                             hotspotSection.addView(
-                                card(device.name ?: "未知设备", "${device.ip}$ports"))
+                                card(device.name ?: "未知设备", "${device.ip}$ports · 点按改名",
+                                onClick = { renameDevice(device) }))
                         }
                     }
                 }
             }
             finishScan("扫描完成：热点 ${hotspotDevices.size} 台，WiFi ${wifiDevices.size} 台")
         }.start()
+    }
+
+    private fun savedLabel(ip: String): String? =
+        getSharedPreferences("labels", MODE_PRIVATE).getString(ip, null)
+
+    private fun renameDevice(device: Device) {
+        val input = android.widget.EditText(this).apply {
+            hint = "给 ${device.ip} 起个名字"
+            setText(savedLabel(device.ip) ?: "")
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("设备备注名")
+            .setView(input)
+            .setPositiveButton("保存") { _, _ ->
+                val label = input.text.toString().trim()
+                val editor = getSharedPreferences("labels", MODE_PRIVATE).edit()
+                if (label.isEmpty()) editor.remove(device.ip)
+                else editor.putString(device.ip, label)
+                editor.apply()
+                scan()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun finishScan(message: String) {
@@ -338,7 +365,8 @@ class MainActivity : Activity() {
     }
 
     private fun probeSubnet(prefix: String): Map<String, List<Int>> {
-        val ports = intArrayOf(80, 443, 8080, 22, 23, 53, 1883, 8883, 8266, 3232)
+        val ports = intArrayOf(80, 443, 8080, 22, 23, 53, 1883, 8883, 8266, 3232,
+            62078, 7000, 5000, 554, 8008, 8009, 5555, 9100, 445, 139, 3389, 5900)
         val pool = Executors.newFixedThreadPool(64)
         val alive = ConcurrentHashMap<String, List<Int>>()
         for (host in 1..254) {
@@ -349,7 +377,19 @@ class MainActivity : Activity() {
             }
         }
         pool.shutdown()
-        pool.awaitTermination(60, TimeUnit.SECONDS)
+        pool.awaitTermination(90, TimeUnit.SECONDS)
+        // Second pass for hosts that missed the first (sleeping phones etc.)
+        val pool2 = Executors.newFixedThreadPool(64)
+        for (host in 1..254) {
+            val ip = "$prefix.$host"
+            if (alive.containsKey(ip)) continue
+            pool2.execute {
+                val open = probeHost(ip, ports)
+                if (open != null) alive[ip] = open
+            }
+        }
+        pool2.shutdown()
+        pool2.awaitTermination(90, TimeUnit.SECONDS)
         return alive
     }
 
@@ -357,7 +397,7 @@ class MainActivity : Activity() {
     private fun probeHost(ip: String, ports: IntArray): List<Int>? {
         var up = false
         try {
-            if (InetAddress.getByName(ip).isReachable(400)) up = true
+            if (InetAddress.getByName(ip).isReachable(800)) up = true
         } catch (e: Exception) {
             // fall through to TCP probe
         }
@@ -365,7 +405,7 @@ class MainActivity : Activity() {
         for (port in ports) {
             try {
                 Socket().use { socket ->
-                    socket.connect(InetSocketAddress(ip, port), 250)
+                    socket.connect(InetSocketAddress(ip, port), 450)
                     open.add(port)
                     up = true
                 }
@@ -373,7 +413,31 @@ class MainActivity : Activity() {
                 if (e.message?.contains("ECONNREFUSED") == true) up = true
             }
         }
+        if (!up && udpProbe(ip)) up = true
         return if (up) open else null
+    }
+
+    /** Any UDP response (mDNS/NetBIOS/DNS) proves the host is up. */
+    private fun udpProbe(ip: String): Boolean {
+        val queries = listOf(
+            5353 to buildDnsQuery("_services._dns-sd._udp.local"),
+            53 to buildDnsQuery("local")
+        )
+        for ((port, query) in queries) {
+            try {
+                DatagramSocket().use { socket ->
+                    socket.soTimeout = 500
+                    socket.send(DatagramPacket(query, query.size,
+                        InetAddress.getByName(ip), port))
+                    val buffer = ByteArray(2048)
+                    socket.receive(DatagramPacket(buffer, buffer.size))
+                    return true
+                }
+            } catch (e: Exception) {
+                // no answer on this port
+            }
+        }
+        return false
     }
 
     // ---------- Device names ----------
@@ -463,9 +527,20 @@ class MainActivity : Activity() {
     }
 
     private fun guessByPorts(ports: List<Int>): String? = when {
+        62078 in ports -> "疑似iPhone/iPad"
+        7000 in ports -> "疑似AirPlay设备（Apple）"
         8266 in ports || 3232 in ports -> "疑似ESP设备"
         1883 in ports || 8883 in ports -> "疑似MQTT设备"
+        8008 in ports || 8009 in ports -> "疑似Chromecast/电视"
+        5555 in ports -> "疑似安卓设备（ADB）"
+        9100 in ports -> "疑似打印机"
+        445 in ports || 139 in ports -> "疑似Windows/共享设备"
+        3389 in ports -> "疑似Windows（远程桌面）"
+        5900 in ports -> "疑似VNC设备"
+        554 in ports -> "疑似摄像头（RTSP）"
         22 in ports -> "疑似Linux/SSH设备"
+        53 in ports -> "疑似路由器/DNS设备"
+        80 in ports || 8080 in ports -> "带Web界面的设备"
         else -> null
     }
 
