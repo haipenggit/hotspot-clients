@@ -282,8 +282,11 @@ class MainActivity : Activity() {
                 return devices
             }
 
-            val hotspotDevices = scanGroup(hotspotIfaces)
-            val wifiDevices = scanGroup(wifiIfaces)
+            var hotspotDevices: List<Device> = emptyList()
+            var wifiDevices: List<Device> = emptyList()
+            val t1 = Thread { hotspotDevices = scanGroup(hotspotIfaces) }
+            val t2 = Thread { wifiDevices = scanGroup(wifiIfaces) }
+            t1.start(); t2.start(); t1.join(); t2.join()
 
             runOnUiThread {
                 wifiSection.removeAllViews()
@@ -367,54 +370,48 @@ class MainActivity : Activity() {
     private fun probeSubnet(prefix: String): Map<String, List<Int>> {
         val ports = intArrayOf(80, 443, 8080, 22, 23, 53, 1883, 8883, 8266, 3232,
             62078, 7000, 5000, 554, 8008, 8009, 5555, 9100, 445, 139, 3389, 5900)
-        val pool = Executors.newFixedThreadPool(64)
-        val alive = ConcurrentHashMap<String, List<Int>>()
+        val alive = ConcurrentHashMap<String, MutableList<Int>>()
+        fun markUp(ip: String) {
+            alive.putIfAbsent(ip, java.util.Collections.synchronizedList(mutableListOf()))
+        }
+        // All host/port probes run in parallel: 254 hosts x 22 ports would
+        // take minutes sequentially, seconds this way.
+        val pool = Executors.newFixedThreadPool(192)
         for (host in 1..254) {
             val ip = "$prefix.$host"
             pool.execute {
-                val open = probeHost(ip, ports)
-                if (open != null) alive[ip] = open
+                try {
+                    if (InetAddress.getByName(ip).isReachable(700)) markUp(ip)
+                } catch (e: Exception) {
+                    // TCP/UDP probes below may still find it
+                }
+            }
+            for (port in ports) {
+                pool.execute {
+                    try {
+                        Socket().use { socket ->
+                            socket.connect(InetSocketAddress(ip, port), 400)
+                            markUp(ip)
+                            alive[ip]?.add(port)
+                        }
+                    } catch (e: Exception) {
+                        if (e.message?.contains("ECONNREFUSED") == true) markUp(ip)
+                    }
+                }
             }
         }
         pool.shutdown()
-        pool.awaitTermination(90, TimeUnit.SECONDS)
-        // Second pass for hosts that missed the first (sleeping phones etc.)
-        val pool2 = Executors.newFixedThreadPool(64)
+        pool.awaitTermination(60, TimeUnit.SECONDS)
+        // UDP second chance for hosts that answered nothing above.
+        val pool2 = Executors.newFixedThreadPool(96)
         for (host in 1..254) {
             val ip = "$prefix.$host"
             if (alive.containsKey(ip)) continue
-            pool2.execute {
-                val open = probeHost(ip, ports)
-                if (open != null) alive[ip] = open
-            }
+            pool2.execute { if (udpProbe(ip)) markUp(ip) }
         }
         pool2.shutdown()
-        pool2.awaitTermination(90, TimeUnit.SECONDS)
-        return alive
-    }
-
-    /** Returns open ports if the host is up (possibly empty), null if down. */
-    private fun probeHost(ip: String, ports: IntArray): List<Int>? {
-        var up = false
-        try {
-            if (InetAddress.getByName(ip).isReachable(800)) up = true
-        } catch (e: Exception) {
-            // fall through to TCP probe
-        }
-        val open = mutableListOf<Int>()
-        for (port in ports) {
-            try {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress(ip, port), 450)
-                    open.add(port)
-                    up = true
-                }
-            } catch (e: Exception) {
-                if (e.message?.contains("ECONNREFUSED") == true) up = true
-            }
-        }
-        if (!up && udpProbe(ip)) up = true
-        return if (up) open else null
+        pool2.awaitTermination(30, TimeUnit.SECONDS)
+        return alive.mapValues { it.value.sorted() }
     }
 
     /** Any UDP response (mDNS/NetBIOS/DNS) proves the host is up. */
