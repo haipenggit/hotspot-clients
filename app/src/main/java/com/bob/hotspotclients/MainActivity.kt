@@ -41,7 +41,8 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var progress: ProgressBar
     private lateinit var selfSection: LinearLayout
-    private lateinit var deviceSection: LinearLayout
+    private lateinit var hotspotSection: LinearLayout
+    private lateinit var wifiSection: LinearLayout
     private lateinit var scanButton: Button
 
     private val mdnsNames = ConcurrentHashMap<String, String>()
@@ -85,9 +86,11 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
         }
         selfSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        deviceSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        hotspotSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        wifiSection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scrollContent.addView(selfSection)
-        scrollContent.addView(deviceSection)
+        scrollContent.addView(hotspotSection)
+        scrollContent.addView(wifiSection)
         root.addView(ScrollView(this).apply { addView(scrollContent) })
 
         setContentView(root)
@@ -146,7 +149,9 @@ class MainActivity : Activity() {
 
     // ---------- Network ----------
 
-    private data class Iface(val name: String, val address: Inet4Address)
+    private enum class Kind { HOTSPOT, WIFI, OTHER }
+    private data class Iface(val name: String, val address: Inet4Address,
+                             val nif: NetworkInterface, val kind: Kind)
     private data class Device(val ip: String, val name: String?, val openPorts: List<Int>)
 
     private fun ipv4Interfaces(): List<Iface> {
@@ -164,7 +169,12 @@ class MainActivity : Activity() {
             }
             for (addr in addrs) {
                 if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                    result.add(Iface(iface.name, addr))
+                    val kind = when {
+                        iface.name.startsWith("ap") || iface.name.startsWith("swlan") -> Kind.HOTSPOT
+                        iface.name.startsWith("wlan") -> Kind.WIFI
+                        else -> Kind.OTHER
+                    }
+                    result.add(Iface(iface.name, addr, iface, kind))
                 }
             }
         }
@@ -194,69 +204,106 @@ class MainActivity : Activity() {
         progress.visibility = android.view.View.VISIBLE
         status.text = "扫描中…"
         selfSection.removeAllViews()
-        deviceSection.removeAllViews()
+        hotspotSection.removeAllViews()
+        wifiSection.removeAllViews()
         mdnsNames.clear()
         startMdnsDiscovery()
 
         Thread {
             val ifaces = ipv4Interfaces()
             val candidates = hotspotCandidates(ifaces)
-            val gatewayIps = candidates.mapNotNull { it.address.hostAddress }.toSet()
+            val hotspotIfaces = candidates.filter { it.kind == Kind.HOTSPOT }
+            val wifiIfaces = candidates.filter { it.kind == Kind.WIFI }
+            val selfIps = candidates.mapNotNull { it.address.hostAddress }.toSet()
 
             runOnUiThread {
                 selfSection.addView(sectionTitle("本机"))
                 if (candidates.isEmpty()) {
-                    selfSection.addView(emptyHint("没找到热点网卡，确认个人热点已开启"))
+                    selfSection.addView(emptyHint("没找到热点/WiFi网卡"))
                 } else {
-                    candidates.forEach { iface ->
-                        selfSection.addView(
-                            card(
-                                "本机（热点网关）",
-                                "${iface.address.hostAddress} · 网卡 ${iface.name}",
-                                accent = true
-                            )
-                        )
+                    hotspotIfaces.forEach { iface ->
+                        selfSection.addView(card("本机热点网关",
+                            "${iface.address.hostAddress} · 网卡 ${iface.name}", accent = true))
+                    }
+                    wifiIfaces.forEach { iface ->
+                        selfSection.addView(card("本机所连WiFi",
+                            "${iface.address.hostAddress} · 网卡 ${iface.name}", accent = true))
                     }
                 }
-                deviceSection.addView(sectionTitle("连接设备"))
-                deviceSection.addView(emptyHint("扫描中…"))
+                hotspotSection.addView(sectionTitle("热点连接设备"))
+                hotspotSection.addView(emptyHint(
+                    if (hotspotIfaces.isEmpty()) "热点未开启" else "扫描中…"))
+                wifiSection.addView(sectionTitle("所连WiFi的设备"))
+                wifiSection.addView(emptyHint(
+                    if (wifiIfaces.isEmpty()) "未连接WiFi" else "扫描中…"))
             }
 
-            if (candidates.isEmpty()) {
-                finishScan("没找到热点网卡")
-                return@Thread
+            // Raw mDNS queries bound to each interface (NsdManager only
+            // browses the default network, so hotspot clients are missed).
+            val rawNames = ConcurrentHashMap<String, String>()
+            val mdnsThreads = candidates.map { iface ->
+                Thread { rawNames.putAll(mdnsQuery(iface)) }.apply { start() }
+            }
+            val ssdpNames = ConcurrentHashMap<String, String>()
+            val ssdpThreads = candidates.map { iface ->
+                Thread { ssdpNames.putAll(ssdpQuery(iface)) }.apply { start() }
             }
 
-            val devices = mutableListOf<Device>()
-            for (candidate in candidates) {
-                val gateway = candidate.address.hostAddress ?: continue
-                val prefix = gateway.substringBeforeLast(".")
-                val alive = probeSubnet(prefix)
-                // Give mDNS a moment to report names before resolving.
-                Thread.sleep(1500)
-                for (ip in alive.keys.sortedBy { it.substringAfterLast(".").toIntOrNull() ?: 0 }) {
-                    if (ip in gatewayIps) continue
-                    val name = mdnsNames[ip] ?: netbiosName(ip) ?: reverseDns(ip)
-                    devices.add(Device(ip, name, alive[ip].orEmpty()))
+            fun scanGroup(group: List<Iface>): List<Device> {
+                val devices = mutableListOf<Device>()
+                for (iface in group) {
+                    val self = iface.address.hostAddress ?: continue
+                    val prefix = self.substringBeforeLast(".")
+                    val alive = probeSubnet(prefix)
+                    mdnsThreads.forEach { it.join(3000) }
+                    ssdpThreads.forEach { it.join(3000) }
+                    for (ip in alive.keys.sortedBy {
+                        it.substringAfterLast(".").toIntOrNull() ?: 0 }) {
+                        if (ip in selfIps) continue
+                        val ports = alive[ip].orEmpty()
+                        val name = rawNames[ip] ?: mdnsNames[ip] ?: ssdpNames[ip]
+                            ?: netbiosName(ip) ?: reverseDns(ip)
+                            ?: httpTitle(ip, ports) ?: guessByPorts(ports)
+                        devices.add(Device(ip, name, ports))
+                    }
                 }
+                return devices
             }
+
+            val hotspotDevices = scanGroup(hotspotIfaces)
+            val wifiDevices = scanGroup(wifiIfaces)
 
             runOnUiThread {
-                deviceSection.removeAllViews()
-                deviceSection.addView(sectionTitle("连接设备（${devices.size} 台）"))
-                if (devices.isEmpty()) {
-                    deviceSection.addView(emptyHint("没扫到设备，确认有设备连着热点"))
+                hotspotSection.removeAllViews()
+                hotspotSection.addView(sectionTitle("热点连接设备（${hotspotDevices.size} 台）"))
+                if (hotspotIfaces.isEmpty()) {
+                    hotspotSection.addView(emptyHint("热点未开启"))
+                } else if (hotspotDevices.isEmpty()) {
+                    hotspotSection.addView(emptyHint("没扫到设备，确认有设备连着热点"))
                 } else {
-                    devices.forEach { device ->
+                    hotspotDevices.forEach { device ->
                         val ports = if (device.openPorts.isEmpty()) ""
                         else " · 开放端口 ${device.openPorts.joinToString(", ")}"
-                        deviceSection.addView(
-                            card(device.name ?: "未知设备", "${device.ip}$ports")
-                        )
+                        hotspotSection.addView(
+                            card(device.name ?: "未知设备", "${device.ip}$ports"))
+                    }
+                }
+                wifiSection.removeAllViews()
+                wifiSection.addView(sectionTitle("所连WiFi的设备（${wifiDevices.size} 台）"))
+                if (wifiIfaces.isEmpty()) {
+                    wifiSection.addView(emptyHint("未连接WiFi"))
+                } else if (wifiDevices.isEmpty()) {
+                    wifiSection.addView(emptyHint("没扫到设备"))
+                } else {
+                    wifiDevices.forEach { device ->
+                        val ports = if (device.openPorts.isEmpty()) ""
+                        else " · 开放端口 ${device.openPorts.joinToString(", ")}"
+                        wifiSection.addView(
+                            card(device.name ?: "未知设备", "${device.ip}$ports"))
                     }
                 }
             }
-            finishScan("扫描完成，共 ${devices.size} 台连接设备")
+            finishScan("扫描完成：热点 ${hotspotDevices.size} 台，WiFi ${wifiDevices.size} 台")
         }.start()
     }
 
@@ -360,6 +407,241 @@ class MainActivity : Activity() {
             offset += 18
         }
         return null
+    }
+
+    private fun guessByPorts(ports: List<Int>): String? = when {
+        8266 in ports || 3232 in ports -> "疑似ESP设备"
+        1883 in ports || 8883 in ports -> "疑似MQTT设备"
+        22 in ports -> "疑似Linux/SSH设备"
+        else -> null
+    }
+
+    private fun httpTitle(ip: String, ports: List<Int>): String? {
+        val port = when {
+            80 in ports -> 80
+            8080 in ports -> 8080
+            else -> return null
+        }
+        return try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(ip, port), 800)
+                socket.soTimeout = 1200
+                socket.getOutputStream().write(
+                    "GET / HTTP/1.0\r\nHost: $ip\r\n\r\n".toByteArray())
+                val text = socket.getInputStream().bufferedReader()
+                    .readText().take(8192)
+                Regex("(?is)<title>(.*?)</title>").find(text)
+                    ?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: Regex("(?im)^Server:\\s*(.+)$").find(text)
+                        ?.groupValues?.get(1)?.trim()
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** SSDP/UPnP discovery bound to one interface; returns ip -> friendly name. */
+    private fun ssdpQuery(iface: Iface): Map<String, String> {
+        val names = mutableMapOf<String, String>()
+        try {
+            java.net.MulticastSocket().use { socket ->
+                socket.networkInterface = iface.nif
+                socket.soTimeout = 2500
+                val request = ("M-SEARCH * HTTP/1.1\r\n" +
+                    "HOST: 239.255.255.250:1900\r\n" +
+                    "MAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n")
+                    .toByteArray()
+                val group = InetAddress.getByName("239.255.255.250")
+                socket.send(DatagramPacket(request, request.size, group, 1900))
+                val deadline = System.currentTimeMillis() + 2800
+                while (System.currentTimeMillis() < deadline) {
+                    val buffer = ByteArray(4096)
+                    val packet = DatagramPacket(buffer, buffer.size)
+                    try {
+                        socket.receive(packet)
+                    } catch (e: Exception) {
+                        break
+                    }
+                    val ip = packet.address.hostAddress ?: continue
+                    if (names.containsKey(ip)) continue
+                    val text = String(buffer, 0, packet.length, Charsets.US_ASCII)
+                    val location = Regex("(?im)^LOCATION:\\s*(\\S+)").find(text)
+                        ?.groupValues?.get(1)
+                    val friendly = location?.let { fetchFriendlyName(it) }
+                    val server = Regex("(?im)^SERVER:\\s*(.+)$").find(text)
+                        ?.groupValues?.get(1)?.trim()
+                    val name = friendly ?: server
+                    if (!name.isNullOrBlank()) names[ip] = name
+                }
+            }
+        } catch (e: Exception) {
+            // interface may not support multicast
+        }
+        return names
+    }
+
+    private fun fetchFriendlyName(url: String): String? {
+        return try {
+            val match = Regex("http://([0-9.]+)(?::(\\d+))?(/\\S*)?").find(url)
+                ?: return null
+            val host = match.groupValues[1]
+            val port = match.groupValues[2].toIntOrNull() ?: 80
+            val path = match.groupValues[3].ifEmpty { "/" }
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), 800)
+                socket.soTimeout = 1200
+                socket.getOutputStream().write(
+                    "GET $path HTTP/1.0\r\nHost: $host\r\n\r\n".toByteArray())
+                val text = socket.getInputStream().bufferedReader()
+                    .readText().take(16384)
+                Regex("(?is)<friendlyName>(.*?)</friendlyName>").find(text)
+                    ?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Raw mDNS PTR queries sent on a specific interface. Parses PTR/SRV/A
+     * records to map device IP -> advertised name. This reaches hotspot
+     * clients, which NsdManager (default network only) cannot.
+     */
+    private fun mdnsQuery(iface: Iface): Map<String, String> {
+        val names = mutableMapOf<String, String>()
+        val serviceTypes = listOf(
+            "_services._dns-sd._udp.local", "_http._tcp.local",
+            "_airplay._tcp.local", "_raop._tcp.local",
+            "_companion-link._tcp.local", "_esphomelib._tcp.local",
+            "_arduino._tcp.local", "_smb._tcp.local", "_ssh._tcp.local",
+            "_ipp._tcp.local", "_googlecast._tcp.local", "_hap._tcp.local"
+        )
+        try {
+            java.net.MulticastSocket().use { socket ->
+                socket.networkInterface = iface.nif
+                socket.soTimeout = 2500
+                val group = InetAddress.getByName("224.0.0.251")
+                for (type in serviceTypes) {
+                    val query = buildDnsQuery(type)
+                    socket.send(DatagramPacket(query, query.size, group, 5353))
+                }
+                val deadline = System.currentTimeMillis() + 2800
+                while (System.currentTimeMillis() < deadline) {
+                    val buffer = ByteArray(8192)
+                    val packet = DatagramPacket(buffer, buffer.size)
+                    try {
+                        socket.receive(packet)
+                    } catch (e: Exception) {
+                        break
+                    }
+                    parseMdnsResponse(buffer, packet.length, names)
+                }
+            }
+        } catch (e: Exception) {
+            // interface may not support multicast
+        }
+        return names
+    }
+
+    private fun buildDnsQuery(name: String): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        out.write(byteArrayOf(0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        for (label in name.split(".")) {
+            out.write(label.length)
+            out.write(label.toByteArray(Charsets.US_ASCII))
+        }
+        out.write(0)
+        out.write(byteArrayOf(0, 12, 0, 1)) // PTR, IN
+        return out.toByteArray()
+    }
+
+    private fun parseMdnsResponse(data: ByteArray, length: Int,
+                                  names: MutableMap<String, String>) {
+        try {
+            if (length < 12) return
+            fun u16(offset: Int): Int =
+                ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+            val qd = u16(4)
+            val total = u16(6) + u16(8) + u16(10)
+            var offset = 12
+            repeat(qd) {
+                offset = skipDnsName(data, offset, length) + 4
+            }
+            val hostToIp = mutableMapOf<String, String>()
+            val instanceToHost = mutableMapOf<String, String>()
+            repeat(total) {
+                if (offset + 10 > length) return
+                val nameEnd = skipDnsName(data, offset, length)
+                val owner = readDnsName(data, offset, length)
+                val type = u16(nameEnd)
+                val rdlen = u16(nameEnd + 8)
+                val rdata = nameEnd + 10
+                if (rdata + rdlen > length) return
+                when (type) {
+                    1 -> if (rdlen == 4) { // A
+                        val ip = (0..3).joinToString(".") {
+                            (data[rdata + it].toInt() and 0xFF).toString()
+                        }
+                        hostToIp[owner.lowercase()] = ip
+                    }
+                    12 -> { // PTR: service type -> instance name
+                        val instance = readDnsName(data, rdata, length)
+                        val short = instance.substringBefore("._")
+                        if (short.isNotBlank() && !short.startsWith("_")) {
+                            instanceToHost[instance.lowercase()] = short
+                        }
+                    }
+                    33 -> { // SRV: instance -> host
+                        if (rdlen > 6) {
+                            val host = readDnsName(data, rdata + 6, length)
+                            val short = owner.substringBefore("._")
+                            if (short.isNotBlank()) {
+                                instanceToHost[host.lowercase()] = short
+                            }
+                        }
+                    }
+                }
+                offset = rdata + rdlen
+            }
+            for ((host, ip) in hostToIp) {
+                val name = instanceToHost[host]
+                    ?: host.removeSuffix(".local").takeIf { it.isNotBlank() }
+                if (!name.isNullOrBlank()) names.putIfAbsent(ip, name)
+            }
+        } catch (e: Exception) {
+            // malformed packet; ignore
+        }
+    }
+
+    private fun skipDnsName(data: ByteArray, start: Int, length: Int): Int {
+        var offset = start
+        while (offset < length) {
+            val len = data[offset].toInt() and 0xFF
+            if (len == 0) return offset + 1
+            if (len and 0xC0 == 0xC0) return offset + 2
+            offset += len + 1
+        }
+        return length
+    }
+
+    private fun readDnsName(data: ByteArray, start: Int, length: Int): String {
+        val labels = mutableListOf<String>()
+        var offset = start
+        var jumps = 0
+        while (offset < length && jumps < 10) {
+            val len = data[offset].toInt() and 0xFF
+            if (len == 0) break
+            if (len and 0xC0 == 0xC0) {
+                if (offset + 1 >= length) break
+                offset = ((len and 0x3F) shl 8) or (data[offset + 1].toInt() and 0xFF)
+                jumps++
+                continue
+            }
+            if (offset + 1 + len > length) break
+            labels.add(String(data, offset + 1, len, Charsets.UTF_8))
+            offset += len + 1
+        }
+        return labels.joinToString(".")
     }
 
     /** mDNS/Bonjour: Apple devices and ESPHome/ESP32 often advertise names. */
