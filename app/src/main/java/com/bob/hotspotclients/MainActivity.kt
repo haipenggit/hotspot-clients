@@ -168,8 +168,18 @@ class MainActivity : Activity() {
             }
             for (addr in addrs) {
                 if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    // ColorOS/OnePlus often names the hotspot interface
+                    // wlan1 (or ap_br_wlan2), not ap0. Heuristics: ap/swlan
+                    // in the name, a wlan interface other than wlan0, or a
+                    // private gateway address ending in .1 means hotspot.
+                    val ipText = addr.hostAddress ?: ""
                     val kind = when {
-                        iface.name.startsWith("ap") || iface.name.startsWith("swlan") -> Kind.HOTSPOT
+                        iface.name.contains("ap") || iface.name.startsWith("swlan") ->
+                            Kind.HOTSPOT
+                        iface.name.startsWith("wlan") && iface.name != "wlan0" ->
+                            Kind.HOTSPOT
+                        ipText.endsWith(".1") && iface.name.startsWith("wlan") ->
+                            Kind.HOTSPOT
                         iface.name.startsWith("wlan") -> Kind.WIFI
                         else -> Kind.OTHER
                     }
@@ -262,7 +272,7 @@ class MainActivity : Activity() {
                         if (ip in selfIps) continue
                         val ports = alive[ip].orEmpty()
                         val name = rawNames[ip] ?: mdnsNames[ip] ?: ssdpNames[ip]
-                            ?: netbiosName(ip) ?: reverseDns(ip)
+                            ?: mdnsUnicastName(ip) ?: netbiosName(ip) ?: reverseDns(ip)
                             ?: httpTitle(ip, ports) ?: guessByPorts(ports)
                         devices.add(Device(ip, name, ports))
                     }
@@ -419,6 +429,37 @@ class MainActivity : Activity() {
             offset += 18
         }
         return null
+    }
+
+    /** Unicast mDNS PTR query straight to one device (port 5353). */
+    private fun mdnsUnicastName(ip: String): String? {
+        val names = mutableMapOf<String, String>()
+        try {
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 700
+                val types = listOf("_services._dns-sd._udp.local",
+                    "_http._tcp.local", "_airplay._tcp.local",
+                    "_companion-link._tcp.local", "_esphomelib._tcp.local")
+                for (type in types) {
+                    val query = buildDnsQuery(type)
+                    // set QU bit (unicast response) in QCLASS
+                    query[query.size - 1] = 0x01
+                    query[query.size - 2] = 0x80.toByte()
+                    socket.send(DatagramPacket(query, query.size,
+                        InetAddress.getByName(ip), 5353))
+                }
+                val deadline = System.currentTimeMillis() + 900
+                while (System.currentTimeMillis() < deadline) {
+                    val buffer = ByteArray(8192)
+                    val packet = DatagramPacket(buffer, buffer.size)
+                    try { socket.receive(packet) } catch (e: Exception) { break }
+                    parseMdnsResponse(buffer, packet.length, names)
+                }
+            }
+        } catch (e: Exception) {
+            // device may not answer mDNS
+        }
+        return names[ip] ?: names.values.firstOrNull()
     }
 
     private fun guessByPorts(ports: List<Int>): String? = when {
